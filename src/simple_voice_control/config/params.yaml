@@ -1,0 +1,78 @@
+# simple_vrc params.yaml
+# All tunable parameters for the simple_voice_control package.
+# Loaded by simple_vrc.launch.py and passed to each node at startup.
+#
+# Edit this file to change behaviour without touching any Python code.
+
+voice_pipeline_node:
+  ros__parameters:
+
+    # Directory to watch for incoming WAV files.
+    # Drop a .wav file here and it will be picked up within poll_interval_sec.
+    watch_dir: /root/simple_vrc_ws/data/input
+
+    # Absolute path to the Vosk model directory.
+    # Download: https://alphacephei.com/vosk/models  (vosk-model-small-en-us-0.15)
+    model_path: /root/vosk-models/vosk-model-small-en-us-0.15
+
+    # Set to true to run spectral subtraction + Wiener filter before ASR.
+    # Set to false to send raw audio directly to Vosk (baseline / no-enhancement mode).
+    enable_enhancement: true
+
+    # How often (in seconds) to scan watch_dir for new .wav files.
+    poll_interval_sec: 0.5
+
+
+confidence_checker:
+  ros__parameters:
+
+    # Commands with confidence >= this value are ACCEPTED and forwarded.
+    confidence_threshold_high: 0.70
+
+    # Commands with confidence in [low, high) trigger a REPEAT REQUEST.
+    # Commands below low are REJECTED outright.
+    confidence_threshold_low: 0.45
+
+    # If true, uncertain commands (conf in [low, high)) ask the user to repeat.
+    # If false, they are rejected instead of requesting a repeat.
+    enable_repeat_request: true
+
+    # Directory for safety event logs (.jsonl files).
+    log_dir: /root/simple_vrc_ws/logs
+
+    # Minimum time (seconds) between two opposite motion commands
+    # (e.g. forward -> backward) before both are accepted.
+    # A faster switch is treated as mis-recognition and rejected.
+    # Note: location commands (go to kitchen etc.) are never flagged as opposites.
+    rapid_change_window_sec: 1.5
+
+
+command_validator:
+  ros__parameters:
+
+    # ── Motion commands (forward / backward / left / right / stop) ────────────
+    # How long (seconds) the robot moves for each motion command
+    # before automatically sending zero velocity.
+    # Does not apply to 'stop' itself.
+    command_duration_sec: 0.50
+
+    # ── Location / navigation commands (go to kitchen / room / etc.) ──────────
+    # Forward speed (m/s) used during all room navigation drives.
+    location_speed_ms: 0.20
+
+    # Drive duration (seconds) for each named destination.
+    # Increase a value to make the robot travel further to that room.
+    # These are the primary values to tune for your Gazebo world layout.
+    location_duration_kitchen:  5.0   # kitchen is further away
+    location_duration_room:     4.0   # room / bedroom
+    location_duration_corridor: 3.0   # corridor / hallway (nearby)
+    location_duration_office:   6.0   # office is the furthest destination
+    #
+    # Supported voice commands and which duration they use:
+    #   "go to kitchen"          -> location_duration_kitchen
+    #   "kitchen"                -> location_duration_kitchen  (short-form alias)
+    #   "go to room"             -> location_duration_room
+    #   "go to bedroom"          -> location_duration_room
+    #   "go to corridor"         -> location_duration_corridor
+    #   "go to hallway"          -> location_duration_corridor
+    #   "go to office"           -> location_duration_office

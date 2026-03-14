@@ -1,0 +1,53 @@
+services:
+
+  # ── Gazebo + TurtleBot3 simulation ─────────────────────────────────────────
+  gazebo_sim:
+    build: .
+    container_name: simple_vrc_gazebo
+    image: simple_vrc:latest
+    stdin_open: true
+    tty: true
+    network_mode: "host"
+    environment:
+      - DISPLAY=host.docker.internal:0.0
+      - QT_X11_NO_MITSHM=1
+      - TURTLEBOT3_MODEL=burger
+      - GAZEBO_MODEL_PATH=/opt/ros/humble/share/turtlebot3_gazebo/models
+    volumes:
+      - ./src:/root/simple_vrc_ws/src
+      - ./data:/root/simple_vrc_ws/data
+      - ./logs:/root/simple_vrc_ws/logs
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    privileged: true
+    command: >
+      bash -c "source /opt/ros/humble/setup.bash &&
+               export TURTLEBOT3_MODEL=burger &&
+               ros2 launch turtlebot3_gazebo turtlebot3_world.launch.py"
+
+  # ── Voice pipeline (3 ROS 2 nodes) ─────────────────────────────────────────
+  vrc_pipeline:
+    build: .
+    container_name: simple_vrc
+    image: simple_vrc:latest
+    stdin_open: true
+    tty: true
+    network_mode: "host"
+    environment:
+      - DISPLAY=host.docker.internal:0.0
+      - QT_X11_NO_MITSHM=1
+      - TURTLEBOT3_MODEL=burger
+      - GAZEBO_MODEL_PATH=/opt/ros/humble/share/turtlebot3_gazebo/models
+    volumes:
+      - ./src:/root/simple_vrc_ws/src
+      - ./data:/root/simple_vrc_ws/data
+      - ./logs:/root/simple_vrc_ws/logs
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    privileged: true
+    depends_on:
+      - gazebo_sim
+    command: >
+      bash -c "source /opt/ros/humble/setup.bash &&
+               cd /root/simple_vrc_ws &&
+               colcon build --symlink-install &&
+               source install/setup.bash &&
+               ros2 launch simple_voice_control simple_vrc.launch.py"
