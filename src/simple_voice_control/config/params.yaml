@@ -15,9 +15,30 @@ voice_pipeline_node:
     # Download: https://alphacephei.com/vosk/models  (vosk-model-small-en-us-0.15)
     model_path: /root/vosk-models/vosk-model-small-en-us-0.15
 
-    # Set to true to run spectral subtraction + Wiener filter before ASR.
-    # Set to false to send raw audio directly to Vosk (baseline / no-enhancement mode).
+    # Set to true to run the full 4-stage enhancement pipeline before ASR.
+    # Set to false to send raw audio directly to Vosk (baseline mode).
     enable_enhancement: true
+
+    # ── Enhancement stage toggles ──────────────────────────────────────────
+    # Stage 1 (NEW): Bandpass filter — removes energy below 80 Hz and above
+    # 4000 Hz before noise estimation. Not present in parent project.
+    use_bandpass: true
+    bp_low_hz: 80.0        # lower cutoff in Hz
+    bp_high_hz: 4000.0     # upper cutoff in Hz
+
+    # Stage 2: Spectral subtraction (same as parent project)
+    use_spectral_sub: true
+    ss_alpha: 2.0          # over-subtraction strength
+    ss_beta: 0.01          # spectral floor (prevents musical noise)
+
+    # Stage 3: Wiener filter (same as parent project)
+    use_wiener: true
+    wiener_smoothing: 0.98
+
+    # Stage 4 (NEW): RMS normalisation — scales every file to the same
+    # loudness before Vosk. Not present in parent project.
+    use_rms_norm: true
+    target_rms: 0.08       # target amplitude (~-22 dBFS). Range: 0.05-0.15
 
     # How often (in seconds) to scan watch_dir for new .wav files.
     poll_interval_sec: 0.5
@@ -26,25 +47,32 @@ voice_pipeline_node:
 confidence_checker:
   ros__parameters:
 
-    # Commands with confidence >= this value are ACCEPTED and forwarded.
-    confidence_threshold_high: 0.70
+    # ── Confidence thresholds (prerequisite check, runs before all rules) ───
+    confidence_threshold_high: 0.70   # >= this → proceed to rules
+    confidence_threshold_low:  0.45   # < this  → REJECT outright
+    enable_repeat_request: true        # true = uncertain → REPEAT, false = REJECT
 
-    # Commands with confidence in [low, high) trigger a REPEAT REQUEST.
-    # Commands below low are REJECTED outright.
-    confidence_threshold_low: 0.45
+    # ── Rule 1: Phonetic Ambiguity Guard ────────────────────────────────────
+    # Compares recognised text against all valid commands using edit-distance.
+    # If the best match scores below min_score → UNKNOWN_COMMAND.
+    # If gap between best and second-best match < gap_threshold → AMBIGUOUS.
+    ambiguity_min_score:     0.65   # minimum score to be considered a match
+    ambiguity_gap_threshold: 0.15   # gap < this means two commands sound too alike
 
-    # If true, uncertain commands (conf in [low, high)) ask the user to repeat.
-    # If false, they are rejected instead of requesting a repeat.
-    enable_repeat_request: true
+    # ── Rule 2: Velocity Escalation Lock ────────────────────────────────────
+    # Robot must receive "stop" before any new motion command while moving.
+    # Set to false to disable (not recommended for demos).
+    enable_motion_lock: true
 
-    # Directory for safety event logs (.jsonl files).
+    # ── Rule 3: Command Flood Guard ─────────────────────────────────────────
+    # If more than max_commands_per_window commands arrive within
+    # flood_window_sec, enter cooldown for cooldown_sec seconds.
+    flood_window_sec:        10.0   # rolling time window in seconds
+    max_commands_per_window: 6      # max commands allowed in that window
+    cooldown_sec:            3.0    # how long to block after flood detected
+
+    # ── Logging ─────────────────────────────────────────────────────────────
     log_dir: /root/simple_vrc_ws/logs
-
-    # Minimum time (seconds) between two opposite motion commands
-    # (e.g. forward -> backward) before both are accepted.
-    # A faster switch is treated as mis-recognition and rejected.
-    # Note: location commands (go to kitchen etc.) are never flagged as opposites.
-    rapid_change_window_sec: 1.5
 
 
 command_validator:

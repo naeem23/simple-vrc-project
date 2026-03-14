@@ -66,10 +66,40 @@ class VoicePipelineNode(Node):
         self.declare_parameter("enable_enhancement", True)
         self.declare_parameter("poll_interval_sec",  0.5)
 
-        self.watch_dir   = self.get_parameter("watch_dir").value
-        self.model_path  = self.get_parameter("model_path").value
-        self.enable_enh  = self.get_parameter("enable_enhancement").value
+        # Enhancement stage toggles (new — not in parent project)
+        self.declare_parameter("use_bandpass",     True)
+        self.declare_parameter("use_spectral_sub", True)
+        self.declare_parameter("use_wiener",       True)
+        self.declare_parameter("use_rms_norm",     True)
+
+        # Enhancement tuning knobs
+        self.declare_parameter("bp_low_hz",        80.0)
+        self.declare_parameter("bp_high_hz",       4000.0)
+        self.declare_parameter("ss_alpha",         2.0)
+        self.declare_parameter("ss_beta",          0.01)
+        self.declare_parameter("wiener_smoothing", 0.98)
+        self.declare_parameter("target_rms",       0.08)
+        self.declare_parameter("noise_frames",     15)
+
+        self.watch_dir     = self.get_parameter("watch_dir").value
+        self.model_path    = self.get_parameter("model_path").value
+        self.enable_enh    = self.get_parameter("enable_enhancement").value
         self.poll_interval = self.get_parameter("poll_interval_sec").value
+
+        # Collect enhancement kwargs forwarded to enhance_audio()
+        self._enh_kwargs = {
+            "use_bandpass":     self.get_parameter("use_bandpass").value,
+            "use_spectral_sub": self.get_parameter("use_spectral_sub").value,
+            "use_wiener":       self.get_parameter("use_wiener").value,
+            "use_rms_norm":     self.get_parameter("use_rms_norm").value,
+            "bp_low_hz":        self.get_parameter("bp_low_hz").value,
+            "bp_high_hz":       self.get_parameter("bp_high_hz").value,
+            "ss_alpha":         self.get_parameter("ss_alpha").value,
+            "ss_beta":          self.get_parameter("ss_beta").value,
+            "wiener_smoothing": self.get_parameter("wiener_smoothing").value,
+            "target_rms":       self.get_parameter("target_rms").value,
+            "noise_frames":     self.get_parameter("noise_frames").value,
+        }
 
         # ── publishers ────────────────────────────────────────────────────
         self.pub_raw    = self.create_publisher(String, "/voice/raw_result",      10)
@@ -97,12 +127,19 @@ class VoicePipelineNode(Node):
         self._watch_thread = threading.Thread(target=self._watch_loop, daemon=True)
         self._watch_thread.start()
 
+        active_stages = " → ".join(s for s, k in [
+            ("bandpass",    "use_bandpass"),
+            ("spectral_sub","use_spectral_sub"),
+            ("wiener",      "use_wiener"),
+            ("rms_norm",    "use_rms_norm"),
+        ] if self._enh_kwargs.get(k, True)) if self.enable_enh else "disabled"
+
         self.get_logger().info("=" * 55)
         self.get_logger().info("  Simple VRC — Voice Pipeline Node")
         self.get_logger().info("=" * 55)
         self.get_logger().info(f"  Watch dir:   {self.watch_dir}")
         self.get_logger().info(f"  Model:       {self.model_path}")
-        self.get_logger().info(f"  Enhancement: {'ON' if self.enable_enh else 'OFF'}")
+        self.get_logger().info(f"  Enhancement: {active_stages}")
         self.get_logger().info(f"  Poll every:  {self.poll_interval}s")
         self.get_logger().info("  Drop a WAV file into the watch dir to process it.")
         self.get_logger().info("=" * 55)
@@ -162,12 +199,21 @@ class VoicePipelineNode(Node):
             return
 
         # ── optional enhancement ──────────────────────────────────────────
+        enhancement_info = {"stages_applied": [], "stage_count": 0}
         t_enh = time.perf_counter()
         if self.enable_enh and HAS_ENHANCER:
             try:
-                audio = enhance_audio(audio, sr)
+                audio = enhance_audio(audio, sr, **self._enh_kwargs)
+                enh_ms = (time.perf_counter() - t_enh) * 1000
+                stages = [s for s, k in [
+                    ("bandpass",    "use_bandpass"),
+                    ("spectral_sub","use_spectral_sub"),
+                    ("wiener",      "use_wiener"),
+                    ("rms_norm",    "use_rms_norm"),
+                ] if self._enh_kwargs.get(k, True)]
+                enhancement_info = {"stages_applied": stages, "stage_count": len(stages)}
                 self.get_logger().info(
-                    f"  Enhancement: {(time.perf_counter() - t_enh)*1000:.0f}ms"
+                    f"  Enhancement: {'+'.join(stages)} | {enh_ms:.0f}ms"
                 )
             except Exception as exc:
                 self.get_logger().warn(f"  Enhancement failed ({exc}), using raw audio.")
@@ -182,7 +228,7 @@ class VoicePipelineNode(Node):
         )
 
         # ── publish ───────────────────────────────────────────────────────
-        self._publish_result(text, confidence, filename)
+        self._publish_result(text, confidence, filename, enhancement_info)
 
         # ── move file to processed/ ───────────────────────────────────────
         try:
@@ -260,15 +306,17 @@ class VoicePipelineNode(Node):
     # Publishers
     # ─────────────────────────────────────────────────────────────────────
 
-    def _publish_result(self, text: str, confidence: float, filename: str):
+    def _publish_result(self, text: str, confidence: float, filename: str,
+                         enhancement_info: dict = None):
         """
         Publish to /voice/raw_result (JSON consumed by confidence_checker)
         and /voice/recognized_text (plain string for debugging).
         """
         payload = {
-            "text":       text,
-            "confidence": round(confidence, 4),
-            "filename":   filename,
+            "text":             text,
+            "confidence":       round(confidence, 4),
+            "filename":         filename,
+            "enhancement_info": enhancement_info or {},
         }
         self.pub_raw.publish(String(data=json.dumps(payload)))
         if text:

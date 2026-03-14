@@ -1,18 +1,13 @@
 """
 simple_voice_control/utils.py
 ──────────────────────────────
-Shared data classes, enums, constants, and SNR-aware threshold logic.
+Shared constants, enums, and data structures.
 Used by voice_pipeline_node, confidence_checker, and command_validator.
-
-Simplified from VRC Group 2 safety_layer/utils.py:
-  - Removed: obstacle detection fields, safety_monitor references
-  - Kept:    SafetyDecision, RejectionReason, VALID_COMMANDS, OPPOSITE_PAIRS,
-             compute_dynamic_threshold, SafetyEvent, SafetyEventLogger
 
 Two command categories:
   MOTION_COMMANDS   — immediate directional controls (forward, left, stop …)
   LOCATION_COMMANDS — destination phrases (go to kitchen, go to room …)
-Both are in VALID_COMMANDS so confidence_checker accepts them.
+Both are in VALID_COMMANDS so the safety gate accepts them.
 command_validator handles them differently (velocity vs timed sequence).
 """
 
@@ -38,11 +33,15 @@ class SafetyDecision(Enum):
 
 
 class RejectionReason(Enum):
-    CONFIDENCE_TOO_LOW     = "CONFIDENCE_TOO_LOW"
-    CONFIDENCE_UNCERTAIN   = "CONFIDENCE_UNCERTAIN"   # → REQUEST_REPEAT
-    RAPID_DIRECTION_CHANGE = "RAPID_DIRECTION_CHANGE"
-    UNKNOWN_COMMAND        = "UNKNOWN_COMMAND"
-    NONE                   = "NONE"
+    # kept
+    CONFIDENCE_TOO_LOW   = "CONFIDENCE_TOO_LOW"
+    CONFIDENCE_UNCERTAIN = "CONFIDENCE_UNCERTAIN"    # → REQUEST_REPEAT
+    UNKNOWN_COMMAND      = "UNKNOWN_COMMAND"
+    NONE                 = "NONE"
+    # new — replaces RAPID_DIRECTION_CHANGE from parent project
+    PHONETIC_AMBIGUITY   = "PHONETIC_AMBIGUITY"      # Rule 1: too similar to another command
+    MOTION_WITHOUT_STOP  = "MOTION_WITHOUT_STOP"     # Rule 2: robot moving, no stop first
+    COMMAND_FLOOD        = "COMMAND_FLOOD"           # Rule 3: too many commands too fast
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -158,126 +157,175 @@ VALID_COMMANDS = (
     | set(MOTION_COMMAND_ALIASES.keys())
 )
 
-OPPOSITE_PAIRS = [
-    ({"forward", "go forward"}, {"backward", "go backward"}),
-    ({"left",   "turn left"},   {"right",    "turn right"}),
-]
+# OPPOSITE_PAIRS removed — replaced by Rule 2 (velocity escalation lock)
+# in confidence_checker.py which tracks actual robot motion state.
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SNR-aware dynamic threshold
-# ─────────────────────────────────────────────────────────────────────────────
-
-def compute_dynamic_threshold(
-    base_high: float,
-    base_low: float,
-    estimated_snr_db: Optional[float],
-) -> tuple[float, float]:
-    """
-    Return (high_threshold, low_threshold) adjusted for estimated SNR.
-
-    Correction formula (from VRC Group 2 Phase 3 results):
-      correction = clip( (10 - snr_db) * 0.01, -0.05, +0.15 )
-      high = clip( base_high + correction, 0.70, 1.00 )
-      low  = clip( base_low  + correction, 0.50, 0.98 )
-
-    Unknown SNR → base thresholds unchanged.
-    """
-    if estimated_snr_db is None:
-        return base_high, base_low
-
-    correction = (10.0 - estimated_snr_db) * 0.01
-    correction = max(-0.05, min(0.15, correction))
-
-    high = max(0.70, min(1.00, base_high + correction))
-    low  = max(0.50, min(0.98, base_low  + correction))
-    return round(high, 3), round(low, 3)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Safety event data class
+# Pipeline event record
+# Captures all three system layers in one entry per voice command:
+#   - Audio enhancement info  (Segment 1 — bandpass/spectral_sub/wiener/rms)
+#   - Safety gate decision    (Segment 2 — 3 rules)
+#   - Command outcome
 # ─────────────────────────────────────────────────────────────────────────────
 
 @dataclass
 class SafetyEvent:
-    """One structured log entry per voice command processed."""
+    """
+    One log record per voice command that enters the pipeline.
 
-    # recognition
-    recognized_text:  str
-    confidence:       float
-    audio_file:       Optional[str]   = None
+    Fields are grouped into four sections:
+      [1] audio      — what came in and how it was enhanced
+      [2] recognition — what Vosk produced
+      [3] safety     — which rule evaluated it and why
+      [4] outcome    — final decision and timing
+    """
 
-    # thresholds
+    # ── [1] Audio ─────────────────────────────────────────────────────────
+    audio_file:          Optional[str] = None
+    enhancement_stages:  list          = field(default_factory=list)
+    # e.g. ["bandpass", "spectral_sub", "wiener", "rms_norm"]
+    enhancement_count:   int           = 0
+    # 0 = no enhancement,  4 = full pipeline
+
+    # ── [2] Recognition ───────────────────────────────────────────────────
+    recognized_text:     str           = ""
+    confidence:          float         = 0.0
+    confidence_band:     str           = "UNKNOWN"
+    # "HIGH" >= thresh_high, "MID" in [low, high), "LOW" < thresh_low
+
+    # ── [3] Safety gate ───────────────────────────────────────────────────
+    rule_triggered:      str           = "none"
+    # "none" | "confidence" | "rule1_ambiguous" | "rule1_no_match"
+    # | "rule2_motion_lock" | "rule3_flood_triggered" | "rule3_flood_cooldown"
+    robot_motion_state:  str           = "still"
+    # motion state of robot at time of evaluation
+    flood_count:         int           = 0
+    # number of commands in the current flood-detection window
+    rejection_reason:    str           = RejectionReason.NONE.value
+
+    # ── [4] Outcome ───────────────────────────────────────────────────────
+    decision:            str           = SafetyDecision.REJECT.value
+    final_action:        str           = "NONE"
+    # the canonical command sent to robot, or "NONE" if not executed
+    processing_latency_ms: float       = 0.0
+    timestamp:           str           = field(
+        default_factory=lambda: datetime.now().isoformat(timespec="milliseconds")
+    )
+
+    # kept for backward compat — confidence_checker still passes these
     base_threshold_high:    float = 0.70
     base_threshold_low:     float = 0.45
     applied_threshold_high: float = 0.70
     applied_threshold_low:  float = 0.45
 
-    # command history
-    rapid_direction_change: bool         = False
-    previous_command:       Optional[str] = None
-
-    # decision
-    decision:         str = SafetyDecision.REJECT.value
-    rejection_reason: str = RejectionReason.NONE.value
-    final_action:     str = "NONE"
-
-    # timing
-    timestamp:             str   = field(default_factory=lambda: datetime.now().isoformat())
-    processing_latency_ms: float = 0.0
-
     def to_dict(self) -> dict:
         return asdict(self)
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2)
+        return json.dumps(self.to_dict())
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Safety event logger
+# Pipeline event logger
+# New log filenames and summary structure — not present in parent project.
 # ─────────────────────────────────────────────────────────────────────────────
 
 class SafetyEventLogger:
     """
-    Appends SafetyEvent records to a JSON-lines file and maintains
-    an in-memory buffer for real-time statistics.
+    Writes one JSON record per line to vrc_pipeline_events_<ts>.jsonl
+    and produces vrc_session_report_<ts>.json on close.
+
+    The session report groups stats by:
+      - decision outcome  (accepted / repeat / rejected)
+      - rejection rule    (which of the 3 safety rules fired)
+      - enhancement usage (how many stages were active per command)
     """
 
     def __init__(self, log_dir: str, session_name: Optional[str] = None):
         os.makedirs(log_dir, exist_ok=True)
         ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
-        name = session_name or f"safety_events_{ts}"
-        self.log_path  = os.path.join(log_dir, f"{name}.jsonl")
-        self.json_path = os.path.join(log_dir, f"{name}_summary.json")
-        self._events: list[SafetyEvent] = []
+        name = session_name or f"vrc_pipeline_events_{ts}"
+        self.log_path    = os.path.join(log_dir, f"{name}.jsonl")
+        self.report_path = os.path.join(log_dir, f"vrc_session_report_{ts}.json")
+        self._records: list[dict] = []
         self._file = open(self.log_path, "a")
 
-    def log(self, event: SafetyEvent):
-        self._events.append(event)
-        self._file.write(event.to_json().replace("\n", " ") + "\n")
+    def log(self, event: SafetyEvent, extra: Optional[dict] = None):
+        """
+        Write one record.  extra{} merges on top of the event dict —
+        used by confidence_checker to attach rule_triggered, robot_motion_state,
+        flood_count without modifying the SafetyEvent dataclass signature.
+        """
+        record = event.to_dict()
+        if extra:
+            record.update(extra)
+        self._records.append(record)
+        self._file.write(json.dumps(record) + "\n")
         self._file.flush()
 
-    def summary(self) -> dict:
-        if not self._events:
+    # ── Session report ────────────────────────────────────────────────────
+
+    def _build_report(self) -> dict:
+        if not self._records:
             return {}
-        total    = len(self._events)
-        accepted = sum(1 for e in self._events if e.decision == SafetyDecision.ACCEPT.value)
-        repeated = sum(1 for e in self._events if e.decision == SafetyDecision.REQUEST_REPEAT.value)
-        rejected = sum(1 for e in self._events if e.decision == SafetyDecision.REJECT.value)
-        avg_lat  = sum(e.processing_latency_ms for e in self._events) / total
+
+        total    = len(self._records)
+        accepted = [r for r in self._records if r["decision"] == SafetyDecision.ACCEPT.value]
+        repeated = [r for r in self._records if r["decision"] == SafetyDecision.REQUEST_REPEAT.value]
+        rejected = [r for r in self._records if r["decision"] == SafetyDecision.REJECT.value]
+
+        avg_lat  = sum(r["processing_latency_ms"] for r in self._records) / total
+
+        # Rejection breakdown by rule
+        rule_counts: dict[str, int] = {}
+        for r in rejected + repeated:
+            rule = r.get("rule_triggered", "unknown")
+            rule_counts[rule] = rule_counts.get(rule, 0) + 1
+
+        # Enhancement usage breakdown
+        enh_totals: dict[str, int] = {}
+        for r in self._records:
+            for stage in r.get("enhancement_stages", []):
+                enh_totals[stage] = enh_totals.get(stage, 0) + 1
+
+        # Confidence band distribution
+        band_counts: dict[str, int] = {}
+        for r in self._records:
+            band = r.get("confidence_band", "UNKNOWN")
+            band_counts[band] = band_counts.get(band, 0) + 1
+
+        # Commands executed — what actually reached the robot
+        executed_commands: dict[str, int] = {}
+        for r in accepted:
+            cmd = r.get("final_action", "NONE")
+            if cmd and cmd != "NONE":
+                executed_commands[cmd] = executed_commands.get(cmd, 0) + 1
+
         return {
-            "total_commands":  total,
-            "accepted":        accepted,
-            "request_repeat":  repeated,
-            "rejected":        rejected,
-            "accept_rate":     round(accepted / total, 3),
-            "avg_latency_ms":  round(avg_lat, 2),
+            "session_summary": {
+                "total_commands":    total,
+                "accepted":          len(accepted),
+                "repeat_requested":  len(repeated),
+                "rejected":          len(rejected),
+                "accept_rate":       round(len(accepted) / total, 3),
+                "avg_latency_ms":    round(avg_lat, 2),
+            },
+            "rejection_breakdown": {
+                "by_rule": rule_counts,
+            },
+            "confidence_distribution": band_counts,
+            "enhancement_usage": {
+                "stages_applied_counts": enh_totals,
+            },
+            "executed_commands": executed_commands,
+            "log_file": os.path.basename(self.log_path),
         }
 
-    def save_summary(self):
-        with open(self.json_path, "w") as f:
-            json.dump(self.summary(), f, indent=2)
+    def save_report(self):
+        with open(self.report_path, "w") as f:
+            json.dump(self._build_report(), f, indent=2)
 
     def close(self):
-        self.save_summary()
+        self.save_report()
         self._file.close()
